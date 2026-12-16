@@ -3,7 +3,7 @@
 SQL analytics project simulating a payments platform: 50 merchants,
 500+ transactions (payments, refunds, chargebacks), 16 months of data.
 
-**Stack:** PostgreSQL · SQL (window functions, CTEs, FILTER) · [your dashboard tool]
+**Stack:** PostgreSQL · SQL (window functions, CTEs, FILTER) · Power BI
 
 ## Business Problem
 
