@@ -1,11 +1,10 @@
 -- ============================================================
--- MERCHANT PERFORMANCE & REVENUE ANALYTICS — QUERY SUITE (v2)
+-- MERCHANT PERFORMANCE & REVENUE ANALYTICS — QUERY SUITE
 -- ============================================================
 -- Every query in this file is independent and can be run in
 -- any order. Each one is annotated with:
 --   * PURPOSE      — what business question it answers
---   * CHANGED      — what was wrong in v1 and why it was fixed
---   * KEY LESSONS  — the SQL pattern being taught
+--   * KEY LESSONS  — the SQL pattern being demonstrated
 -- ============================================================
 
 
@@ -17,33 +16,15 @@
 --   volume) and what the platform actually earns (net commission
 --   after refunds and chargebacks reverse it).
 --
--- CHANGED (v1 → v2)
---   1. Renamed "MRR" → "gross_payment_volume" and "net_revenue"
---      → "net_payment_volume". MRR is a SaaS term; for a payments
---      platform, SUM(amount) is GPV (gross payment volume), and
---      the platform's revenue is the COMMISSION, not the volume.
---      This is the #1 term a fintech interviewer will probe.
---   2. Removed hardcoded '2026-01-01' filter — a reviewer running
---      this in 2027 would get zero rows. Data window is bounded
---      by MIN/MAX transaction_date in the data itself.
---   3. Added transaction counts so you can sanity-check volume
---      vs value (a month with 5 huge payments ≠ a month with 500
---      small ones, but both look similar in SUM(amount)).
---   4. Renamed "effective_commission_rate_pct" →
---      "net_take_rate_pct" — the platform's net take rate is
---      net commission / net volume, and this is the standard
---      fintech term.
---   5. Added COALESCE(..., 0) on refund/chargeback commissions.
---      If a month has no refunds, SUM() over the empty set returns
---      NULL, which poisons all downstream arithmetic.
---   6. Split gross vs net take rate — worth seeing both.
---
 -- KEY LESSONS
 --   * DATE_TRUNC('month', ...) is the standard Postgres bucketing.
 --   * Conditional aggregation pivots rows into columns — no JOINs
 --     to separate monthly/refund/chargeback tables required.
 --   * NULLIF(denominator, 0) prevents divide-by-zero without a
 --     separate WHERE clause.
+--   * GPV (gross payment volume) ≠ revenue. Revenue is the
+--     COMMISSION, not the volume. This is the #1 term a fintech
+--     interviewer will probe.
 -- ============================================================
 WITH monthly_agg AS (
     SELECT
@@ -117,37 +98,19 @@ ORDER BY month;
 --   Rank acquisition channels by lifetime revenue, revenue per
 --   currently-active merchant, and lifetime churn.
 --
--- CHANGED (v1 → v2)
---   1. The v1 query mixed "all merchants" (in the revenue CTE)
---      with "only active merchants" (in the count CTE). Result:
---      revenue_per_active_merchant was dividing lifetime revenue
---      (includes churned) by active count (excludes churned) —
---      a number that looks bigger than reality.
---      v2 computes two clean views:
---        - lifetime revenue per channel (all statuses)
---        - revenue per active merchant (active only, last 12 mo)
---   2. Added `channel_monthly_signups` usage — v1 declared it but
---      never joined it. Now used for avg signups/month, which
---      answers "which channels are firing on all cylinders?"
---   3. Renamed churn_rate_pct → lifetime_churn_pct. It's a
---      lifetime metric, not a period metric, and that matters
---      when a reviewer compares it to Query 3's monthly rate.
---   4. COALESCE around LEFT JOIN outputs so channels with zero
---      activity don't produce NULL rows in derived metrics.
---   5. Removed hardcoded dates; the "last 12 months" is anchored
---      to MAX(transaction_date) in the data.
---
 -- KEY LESSONS
 --   * LEFT JOIN from a dimension (channels) to facts prevents
 --     silent drops when one channel has no rows.
+--   * Keep "lifetime" metrics and "period" metrics separate.
+--     Dividing lifetime revenue by active count produces a
+--     number bigger than reality.
 --   * AVG over monthly counts ≠ COUNT over months — dividing
 --     signups by months present is not "average per month" if
 --     some months have no signups. Track both.
 -- ============================================================
 WITH channels AS (
     -- Explicit channel dimension. Ensures channels with zero
-    -- merchants still appear (relevant if you ever add a
-    -- channel that hasn't launched yet).
+    -- merchants still appear.
     SELECT unnest(ARRAY[
         'Direct Sales', 'Digital', 'Agency', 'Partner Referral'
     ]) AS channel
@@ -251,54 +214,30 @@ ORDER BY volume_rank NULLS LAST;
 -- ============================================================
 -- PURPOSE
 --   Month-by-month merchant churn, new signups, and net change.
---   This is the query that depends on the new `churned_at` column.
---
--- CHANGED (v1 → v2)
---   The v1 query had two bugs that made the chart misleading:
---
---   BUG A — "Time-travel churn."
---     v1 counted a merchant as churned in every month >= their
---     signup_date, because it filtered on signup_date, not on
---     when they actually churned. A merchant who left in April
---     appeared as churned in January. The cumulative-churn curve
---     was flat, and net_merchant_change (a LAG diff) was near
---     zero in months where the business was actually shrinking.
---
---   BUG B — "Cumulative signups" mislabeled as "starting_active."
---     v1's starting_active_merchants was COUNT over everyone ever
---     signed up. That's cumulative signups, not active base.
---
---   v2 fixes both by reading `churned_at`. The math is now:
---     active_at_start     = signed up before month, churned on/after it
---     new_in_month        = signed up during month
---     churned_in_month    = churned_at during month
---     active_at_end       = start + new − churned
---
---   Definition choice (documented, not hidden):
---     Suspended merchants have churned_at IS NULL (by constraint),
---     so they count as "not yet churned." Reasonable: suspended
---     customers haven't left; they're just paused.
---
---   Also: v1's hardcoded generate_series('2026-01-01','2026-04-30')
---   is replaced with an automatic series from MIN(signup_date) to
---   MAX(transaction_date). The query now adapts to new data.
+--   Depends on the `churned_at` event column, not just status.
 --
 -- KEY LESSONS
---   * COUNT(*) FILTER (WHERE ...) is cleaner than SUM(CASE WHEN).
---     Both work; FILTER is standard SQL:2003 and faster to read.
+--   * Churn must be measured when it happened (churned_at),
+--     not by joining on signup_date — otherwise a merchant
+--     who leaves in April appears churned in January
+--     ("time-travel churn").
 --   * generate_series + CROSS JOIN is the standard "calendar
 --     table" pattern for time series where some months have no
---     activity. Without it, months with zero churn are MISSING
---     from the result, and a line chart will interpolate across
---     them — hiding the "zero churn" month entirely.
---   * If you ever add event timestamps, always add an
---     `*_at` column rather than relying on status flags alone.
+--     activity. Without it, zero-churn months are missing from
+--     the result and a line chart interpolates across them.
+--   * COUNT(*) FILTER (WHERE ...) is cleaner than SUM(CASE WHEN).
+--   * Bounds derived from the data (MIN/MAX) keep the query
+--     correct in future years — no hardcoded date window.
+--   * Suspended merchants have churned_at IS NULL (by constraint),
+--     so they count as "not yet churned". Documented choice:
+--     suspended customers haven't left, they're paused.
 -- ============================================================
 WITH bounds AS (
     SELECT
-        DATE_TRUNC('month', MIN(signup_date))           AS first_month,
-        DATE_TRUNC('month', MAX(transaction_date))      AS last_month
-    FROM merchants, transactions
+        DATE_TRUNC('month', (SELECT MIN(signup_date) FROM merchants))::timestamptz
+                                                             AS first_month,
+        DATE_TRUNC('month',  (SELECT MAX(transaction_date) FROM transactions))
+                                                             AS last_month
 ),
 months AS (
     SELECT generate_series(first_month, last_month, '1 month') AS analysis_month
@@ -352,34 +291,20 @@ ORDER BY analysis_month;
 -- PURPOSE
 --   Identify the top-N merchants by lifetime payment volume,
 --   and show how concentrated revenue is (Pareto / "80/20" view).
---
--- CHANGED (v1 → v2)
---   1. Removed `WHERE m.status = 'Active'`. Concentration risk
---      measures exposure to customers, and churned customers
---      still contributed revenue — excluding them understates
---      how much revenue was concentrated in now-gone merchants.
---      The query now includes ALL merchants; the client can
---      filter to Active if desired.
---   2. Replaced the hardcoded `DATE '2026-04-30'` with
---      MAX(transaction_date) from the data — no more empty
---      results in 2027.
---   3. Added `cumulative_volume_pct` alongside the rank so a
---      reader sees "top 5 = 62% of volume" without doing math.
---   4. Renamed `row_number` → `revenue_rank` — clearer intent.
---   5. Added an aggregation row via ROLLUP so you get totals.
---      (Commented out by default because it pollutes top-N
---      results; uncomment for the summary view.)
+--   Includes ALL merchants (not just Active) — churned merchants
+--   still contributed revenue, and excluding them would understate
+--   how much revenue was concentrated in now-gone merchants.
 --
 -- KEY LESSONS
 --   * `SUM(x) OVER (ORDER BY x DESC)` gives a running total —
 --     the Pareto curve in one line.
 --   * Always anchor "days since" calculations to a data-derived
 --     date, not a hardcoded literal.
---   * Top-N queries: consider RANK vs ROW_NUMBER. ROW_NUMBER
---     gives unique ranks (ties broken arbitrarily); RANK gives
---     tied items the same rank. For "top 20 merchants" ROW_NUMBER
---     is fine; for "which merchants are in the top revenue tier"
---     use RANK.
+--   * Top-N: ROW_NUMBER gives unique ranks (ties broken by the
+--     ORDER BY list — include a tiebreaker like name ASC so the
+--     result is deterministic). RANK gives tied items the same
+--     rank. Use ROW_NUMBER for "top 20 merchants", RANK for
+--     "which merchants are in the top revenue tier".
 -- ============================================================
 WITH anchor AS (
     SELECT MAX(transaction_date) AS snapshot_date FROM transactions
@@ -417,7 +342,7 @@ SELECT
     ROUND(mr.avg_transaction_value, 2)                   AS avg_tx_value,
     -- Running share of total lifetime volume
     ROUND(
-        100.0 * SUM(mr.total_volume) OVER (ORDER BY mr.total_volume DESC)
+        100.0 * SUM(mr.total_volume) OVER (ORDER BY mr.total_volume DESC, mr.name ASC)
               / SUM(mr.total_volume) OVER (),
         1
     )                                                    AS cumulative_volume_pct,
@@ -426,7 +351,8 @@ SELECT
         100.0 * mr.total_volume / SUM(mr.total_volume) OVER (),
         2
     )                                                    AS volume_share_pct,
-    ROW_NUMBER() OVER (ORDER BY mr.total_volume DESC)    AS revenue_rank,
+    ROW_NUMBER() OVER (ORDER BY mr.total_volume DESC, mr.name ASC)
+                                                         AS revenue_rank,
     -- Days since last payment, relative to data snapshot
     (a.snapshot_date::date - mr.last_payment::date)      AS days_since_last_payment
 FROM merchant_revenue mr
@@ -442,34 +368,15 @@ LIMIT 20;
 --   Flag merchants showing warning signs: high refund rate,
 --   chargebacks, or "Active" status with no recent activity.
 --
--- CHANGED (v1 → v2)
---   1. CRITICAL: v1 filtered `WHERE risk_flag != 'HEALTHY'` —
---      but risk_flag is a SELECT alias, and Postgres evaluates
---      WHERE before SELECT. That query CRASHED with
---      "column \"risk_flag\" does not exist."
---      v2 computes risk_flag in a CTE, then filters in an outer
---      query. This is the standard fix for "alias in WHERE."
---   2. CRITICAL: v1's CASE ordering made "Active but no
---      transactions" fall through incorrectly. The `NO TRANSACTIONS`
---      check was `last_activity_date IS NULL`, but a date
---      comparison (`NULL < date`) returns NULL, not TRUE — so
---      the row silently fell into 'HEALTHY'. v2 places the NULL
---      check first, before any date comparison.
---   3. Added explicit CHURNED flag. In v1, churned merchants
---      with no transactions fell through to 'HEALTHY' and then
---      got included by the outer `OR status = 'Churned'` filter
---      — misleadingly labeled as "healthy."
---   4. Replaced hardcoded '2026-03-01' with
---      MAX(transaction_date) - 60 days. Data-relative, so
---      doesn't age out.
---   5. Added `revenue_at_risk` column: for each flagged
---      merchant, the revenue they generated — so you can
---      prioritize which leaks actually matter in dollars.
---
 -- KEY LESSONS
---   * Alias-in-WHERE is a top-3 SQL gotcha. Fix by CTE wrapping.
+--   * Alias-in-WHERE is a top-3 SQL gotcha. WHERE runs before
+--     SELECT, so a column alias defined in SELECT cannot be
+--     referenced in WHERE. Fix by computing the flag in a CTE
+--     and filtering in an outer query.
 --   * CASE WHEN evaluates in order — put NULL checks before
---     comparisons, and specific cases before general ones.
+--     date comparisons. `NULL < date` returns NULL, not TRUE,
+--     so a row with no activity silently falls through to the
+--     ELSE branch unless you handle payment_count = 0 first.
 --   * Filtering to "problem rows" via a flag column is cleaner
 --     than a giant WHERE with OR chains.
 -- ============================================================

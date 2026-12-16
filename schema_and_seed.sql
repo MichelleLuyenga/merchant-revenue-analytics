@@ -1,10 +1,9 @@
 -- ============================================
--- MERCHANT PERFORMANCE ANALYTICS SCHEMA (v2)
--- Changes vs v1:
---   1. Added merchants.churned_at + constraints
---   2. All merchants inserted as Active; 6 flipped to Churned with explicit dates
---   3. Churned merchants transact across their full life (signup → churn)
---   4. setseed() for reproducible data
+-- MERCHANT PERFORMANCE ANALYTICS SCHEMA
+-- ============================================
+-- Simulates a payments platform: 50 merchants, 500+ transactions.
+-- Merchant statuses: Active, Churned (with churned_at timestamp),
+-- and Suspended (churned_at stays NULL — paused, not gone).
 -- ============================================
 
 DROP TABLE IF EXISTS transactions CASCADE;
@@ -123,9 +122,24 @@ UPDATE merchants SET status = 'Churned', churned_at = '2026-03-10'::timestamptz 
 UPDATE merchants SET status = 'Churned', churned_at = '2026-04-05'::timestamptz WHERE name = 'Pacific Plumbing Co';
 
 -- ============================================
+-- Mark 3 merchants as Suspended (one per major channel)
+-- churned_at stays NULL — the chk_churned_matches_status
+-- constraint requires it for non-Churned rows.
+-- Suspended merchants still receive transactions in the DO
+-- block below; the seed has no suspended_at timestamp, so
+-- suspension timing is not modeled (limitation noted in README).
+-- ============================================
+
+UPDATE merchants SET status = 'Suspended' WHERE name IN (
+    'Sunset Yoga Studio',      -- Direct Sales
+    'AudioStream Pro',         -- Digital
+    'Harmony Wellness Center'  -- Agency
+);
+
+-- ============================================
 -- SEED: 500+ Transactions
--- Active merchants: signup → 2026-04-30 (unchanged)
--- Churned merchants: signup → day before churned_at
+-- Active / Suspended: signup → 2026-04-30
+-- Churned: signup → day before churned_at
 -- ============================================
 
 SELECT setseed(0.42);
